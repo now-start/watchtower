@@ -128,7 +128,7 @@ func sortByDependencies(containers []types.Container) ([]types.Container, error)
 	}
 
 	// Phase 2: Initialize processing queue with containers that have no dependencies
-	queue := initializeQueue(indegree)
+	queue := initializeQueue(indegree, containerMap)
 
 	// Phase 3: Process the queue using Kahn's algorithm
 	// While there are containers with no remaining dependencies:
@@ -149,12 +149,27 @@ func sortByDependencies(containers []types.Container) ([]types.Container, error)
 		}).Debug("Added container to sorted list")
 
 		// Update all containers that depend on this one
+		// We collect new zero-indegree candidates and sort them to maintain determinism
+		var newlyReady []string
 		for _, dependent := range adjacency[current] {
 			indegree[dependent]--
-			// If this dependent now has no remaining dependencies, add to queue
+			// If this dependent now has no remaining dependencies, it's a candidate
 			if indegree[dependent] == 0 {
-				queue = append(queue, dependent)
+				newlyReady = append(newlyReady, dependent)
 			}
+		}
+
+		if len(newlyReady) > 0 {
+			// Sort newly ready containers before adding to queue
+			sort.Slice(newlyReady, func(i, j int) bool {
+				nameI := containerMap[newlyReady[i]].Name()
+				nameJ := containerMap[newlyReady[j]].Name()
+				if nameI != nameJ {
+					return nameI > nameJ
+				}
+				return newlyReady[i] > newlyReady[j]
+			})
+			queue = append(queue, newlyReady...)
 		}
 	}
 
@@ -169,22 +184,23 @@ func sortByDependencies(containers []types.Container) ([]types.Container, error)
 // buildDependencyGraph constructs the dependency graph data structures for topological sorting.
 //
 // This function builds three key data structures:
-// - containerMap: Maps normalized container identifiers to container objects for O(1) lookup
-// - indegree: Tracks number of incoming dependencies for each container (nodes with indegree 0 have no dependencies)
+// - containerMap: Maps unique container IDs to container objects for O(1) lookup
+// - indegree: Tracks number of incoming dependencies for each container
 // - adjacency: Lists containers that depend on each container (outgoing edges)
 //
 // Normalization ensures consistent handling of Docker Compose service names vs container names.
-// Container links from c.Links() are already normalized.
+// Identifiers are used to resolve dependencies between containers, while unique IDs
+// are used as graph nodes to handle multiple instances of the same service (e.g., replicas).
 //
 // Parameters:
 //   - containers: List of containers to build graph for.
 //
 // Returns:
-//   - map[string]types.Container: Container lookup map
-//   - map[string]int: Indegree count for each container
-//   - map[string][]string: Adjacency list (container -> dependents)
-//   - map[types.Container]string: Reverse map from container to normalized identifier
-//   - error: IdentifierCollisionError if duplicate identifiers detected, nil otherwise
+//   - map[string]types.Container: Container lookup map (ID -> container)
+//   - map[string]int: Indegree count for each container ID
+//   - map[string][]string: Adjacency list (container ID -> dependent IDs)
+//   - map[types.Container]string: Reverse map from container to its unique ID
+//   - error: nil (IdentifierCollisionError removed as it's no longer an error)
 func buildDependencyGraph(
 	containers []types.Container,
 ) (map[string]types.Container, map[string]int, map[string][]string, map[types.Container]string, error) {
@@ -193,46 +209,33 @@ func buildDependencyGraph(
 	adjacency := make(map[string][]string)
 	normalizedMap := make(map[types.Container]string)
 
-	// Use temporary map to collect all containers per normalized identifier
-	tempMap := make(map[string][]types.Container)
+	// Map normalized identifiers to all container IDs that use them
+	identifierToIDs := make(map[string][]string)
 
 	for _, c := range containers {
+		id := string(c.ID())
 		normalizedIdentifier := util.NormalizeContainerName(container.ResolveContainerIdentifier(c))
-		tempMap[normalizedIdentifier] = append(tempMap[normalizedIdentifier], c)
-	}
 
-	// Check for identifier collisions
-	for identifier, containers := range tempMap {
-		if len(containers) > 1 {
-			logrus.Errorf(
-				"Identifier collision detected: '%s' used by multiple containers: %v",
-				identifier,
-				containers,
-			)
-
-			return nil, nil, nil, nil, IdentifierCollisionError{
-				DuplicateIdentifier: identifier,
-				AffectedContainers:  containers,
-			}
-		}
-		// No collision, populate maps
-		containerMap[identifier] = containers[0]
-		indegree[identifier] = 0
-		normalizedMap[containers[0]] = identifier
+		containerMap[id] = c
+		indegree[id] = 0
+		normalizedMap[c] = id
+		identifierToIDs[normalizedIdentifier] = append(identifierToIDs[normalizedIdentifier], id)
 	}
 
 	// Build the graph by processing container links (dependencies)
-	// For each container, increment its indegree for each link it has to an existing container
+	// For each container, increment its indegree for each link it has to existing containers
 	// Add reverse edges in adjacency list: link target -> dependent container
 	for _, c := range containers {
-		normalizedIdentifier := normalizedMap[c]
-		// c.Links() already returns normalized container names
+		id := normalizedMap[c]
+		// c.Links() already returns normalized container names/identifiers
 		for _, normalizedLink := range c.Links() {
-			if _, exists := containerMap[normalizedLink]; exists {
-				// This container depends on the linked container, so increment its indegree
-				indegree[normalizedIdentifier]++
-				// The linked container has this container as a dependent
-				adjacency[normalizedLink] = append(adjacency[normalizedLink], normalizedIdentifier)
+			if targetIDs, exists := identifierToIDs[normalizedLink]; exists {
+				for _, targetID := range targetIDs {
+					// This container depends on the linked container(s)
+					indegree[id]++
+					// The linked container has this container as a dependent
+					adjacency[targetID] = append(adjacency[targetID], id)
+				}
 			}
 		}
 	}
@@ -243,26 +246,35 @@ func buildDependencyGraph(
 // initializeQueue creates the initial processing queue for Kahn's algorithm.
 //
 // This function identifies all containers with no dependencies (indegree 0) and
-// sorts them in reverse alphabetical order to ensure deterministic ordering
-// when multiple containers have zero indegree. This provides consistent,
-// reproducible sorting order for containers with no dependencies.
+// sorts them in reverse alphabetical order by container name (with ID as tie-breaker)
+// to ensure deterministic ordering when multiple containers have zero indegree.
+// This provides consistent, reproducible sorting order for containers with no dependencies.
 //
 // Parameters:
-//   - indegree: Map of container identifiers to their indegree count.
+//   - indegree: Map of container IDs to their indegree count.
+//   - containerMap: Map of container IDs to container objects for name lookup.
 //
 // Returns:
-//   - []string: Sorted queue of container identifiers with zero indegree.
-func initializeQueue(indegree map[string]int) []string {
+//   - []string: Sorted queue of container IDs with zero indegree.
+func initializeQueue(indegree map[string]int, containerMap map[string]types.Container) []string {
 	var queue []string
 
-	for identifier, deg := range indegree {
+	for id, deg := range indegree {
 		if deg == 0 {
-			queue = append(queue, identifier)
+			queue = append(queue, id)
 		}
 	}
 
-	// Sort queue in reverse alphabetical order to ensure deterministic ordering
-	sort.Sort(sort.Reverse(sort.StringSlice(queue)))
+	// Sort queue by name in reverse alphabetical order, using ID as a tie-breaker,
+	// to ensure deterministic ordering.
+	sort.Slice(queue, func(i, j int) bool {
+		nameI := containerMap[queue[i]].Name()
+		nameJ := containerMap[queue[j]].Name()
+		if nameI != nameJ {
+			return nameI > nameJ
+		}
+		return queue[i] > queue[j]
+	})
 
 	return queue
 }
@@ -295,8 +307,8 @@ func detectAndReportCycle(
 		processed := make(map[string]bool)
 
 		for _, c := range sorted {
-			normalizedIdentifier := normalizedMap[c]
-			processed[normalizedIdentifier] = true
+			id := normalizedMap[c]
+			processed[id] = true
 		}
 
 		var unprocessed []string
